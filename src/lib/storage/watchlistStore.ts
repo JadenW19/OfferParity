@@ -187,14 +187,46 @@ export async function getWorkspaceByToken(
   if (!trimmed) return null;
 
   const redis = getRedisClient();
+  let workspace: WatchlistWorkspace | null = null;
+
   if (!redis) {
     const id = memoryStore.tokenToWorkspaceId.get(trimmed);
-    return id ? (memoryStore.workspaces.get(id) ?? null) : null;
+    workspace = id ? (memoryStore.workspaces.get(id) ?? null) : null;
+  } else {
+    const id = await redis.get<string>(`${TOKEN_MAP_KEY_PREFIX}${trimmed}`);
+    if (id) {
+      workspace = await getWorkspaceById(id);
+    }
   }
 
-  const id = await redis.get<string>(`${TOKEN_MAP_KEY_PREFIX}${trimmed}`);
-  if (!id) return null;
-  return getWorkspaceById(id);
+  if (workspace) {
+    return workspace;
+  }
+
+  const adminToken = process.env.OFFERPARITY_ADMIN_TOKEN?.trim();
+  if (adminToken && trimmed === adminToken) {
+    const nowIso = new Date().toISOString();
+    const adminWorkspace: WatchlistWorkspace = {
+      id: "ws_admin_offerparity",
+      managementToken: adminToken,
+      email: "offerparity@gmail.com",
+      brandName: "OfferParity Admin Workspace",
+      plan: "agency",
+      status: "active",
+      maxItems: resolveMaxItemsForPlan("agency"),
+      stripeCustomerId: null,
+      stripeSubscriptionId: null,
+      stripeCheckoutSessionId: null,
+      slackWebhookUrl: null,
+      pilotExpiresAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    await saveWorkspaceRecord(adminWorkspace);
+    return adminWorkspace;
+  }
+
+  return null;
 }
 
 export async function getWorkspaceBySessionId(

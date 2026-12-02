@@ -261,4 +261,35 @@ describe("Watchlist Store, Hourly Regression Runner & Billing Routes (Option 2)"
     );
     expect([404, 503]).toContain(portalRes.status);
   });
+
+  it("auto-provisions a non-expiring agency admin workspace when OFFERPARITY_ADMIN_TOKEN matches", async () => {
+    const prev = process.env.OFFERPARITY_ADMIN_TOKEN;
+    process.env.OFFERPARITY_ADMIN_TOKEN = "adm_test_secret_token_1234567890";
+    try {
+      const denied = await watchlistGet(
+        new Request("http://localhost:3000/api/watchlist?token=wrong_token_12345678")
+      );
+      expect(denied.status).toBe(404);
+
+      const okRes = await watchlistGet(
+        new Request(
+          "http://localhost:3000/api/watchlist?token=adm_test_secret_token_1234567890"
+        )
+      );
+      expect(okRes.status).toBe(200);
+      const data = (await okRes.json()) as {
+        workspace: { plan: string; maxItems: number; email: string; pilotExpiresAt: string | null };
+      };
+      expect(data.workspace.plan).toBe("agency");
+      expect(data.workspace.maxItems).toBe(250);
+      expect(data.workspace.email).toBe("offerparity@gmail.com");
+      expect(data.workspace.pilotExpiresAt).toBeNull();
+    } finally {
+      if (prev === undefined) {
+        delete process.env.OFFERPARITY_ADMIN_TOKEN;
+      } else {
+        process.env.OFFERPARITY_ADMIN_TOKEN = prev;
+      }
+    }
+  });
 });
