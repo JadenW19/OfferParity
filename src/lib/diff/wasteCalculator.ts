@@ -1,13 +1,10 @@
+import { roundCurrency } from "@/lib/diff/parityEngine";
 import type {
   OverallVerdict,
   ParityCheck,
   WasteEstimate,
   WasteFactor,
 } from "@/lib/schemas";
-
-function roundCurrency(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
 
 function clampWeight(weight: number): number {
   if (!Number.isFinite(weight)) {

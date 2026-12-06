@@ -1,3 +1,4 @@
+import { Agent } from "undici";
 import type {
   FixtureScenarioId,
   RedirectHop,
@@ -8,9 +9,10 @@ import type {
 import { resolveFixtureSnapshot } from "@/lib/fixtures/demoScenarios";
 import { parseHtmlStorefrontMetadata } from "@/lib/verifier/htmlMetadataParser";
 import {
-  assertSafeUrl,
+  resolveSafeUrl,
   SsrfBlockedError,
   type DnsLookupFn,
+  type SafeResolvedUrl,
 } from "@/lib/verifier/ssrfGuard";
 
 const DEFAULT_TIMEOUT_MS = 8000;
@@ -451,6 +453,36 @@ function buildErrorSnapshot(params: {
   };
 }
 
+async function fetchWithPinnedIp(
+  resolved: SafeResolvedUrl,
+  init: RequestInit,
+  customFetchImpl?: typeof fetch
+): Promise<Response> {
+  if (customFetchImpl || !resolved.pinnedAddress || !resolved.pinnedFamily) {
+    const impl = customFetchImpl ?? fetch;
+    return impl(resolved.url.toString(), init);
+  }
+
+  const pinnedAddress = resolved.pinnedAddress;
+  const pinnedFamily = resolved.pinnedFamily;
+  const dispatcher = new Agent({
+    connect: {
+      lookup: (_hostname, _opts, cb) => {
+        cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+      },
+    },
+  });
+
+  try {
+    return await fetch(resolved.url.toString(), {
+      ...init,
+      dispatcher,
+    } as RequestInit);
+  } finally {
+    void dispatcher.close();
+  }
+}
+
 /**
  * Verify a storefront landing page deterministically via fixture lookup or
  * an SSRF-hardened live HTTP fetch with manual redirect checks, WAF detection,
@@ -469,7 +501,7 @@ export async function verifyStorefront(
     return fixtureSnapshot;
   }
 
-  const fetchImpl = input.fetchImpl ?? fetch;
+  const customFetchImpl = input.fetchImpl;
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
   const timeoutHandle = setTimeout(() => {
@@ -482,27 +514,31 @@ export async function verifyStorefront(
   let currentUrl = input.landingPageUrl;
 
   try {
-    const initialSafeUrl = await raceWithAbort(
-      assertSafeUrl(input.landingPageUrl, input.lookupFn),
+    let currentSafe = await raceWithAbort(
+      resolveSafeUrl(input.landingPageUrl, input.lookupFn),
       controller.signal
     );
-    currentUrl = initialSafeUrl.toString();
+    currentUrl = currentSafe.url.toString();
 
     let finalResponse: Response | null = null;
 
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
       const response = await raceWithAbort(
-        fetchImpl(currentUrl, {
-          method: "GET",
-          redirect: "manual",
-          signal: controller.signal,
-          headers: {
-            "User-Agent": USER_AGENT,
-            "Accept-Language": resolveAcceptLanguage(input.expectedCurrency),
-            Accept:
-              "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        fetchWithPinnedIp(
+          currentSafe,
+          {
+            method: "GET",
+            redirect: "manual",
+            signal: controller.signal,
+            headers: {
+              "User-Agent": USER_AGENT,
+              "Accept-Language": resolveAcceptLanguage(input.expectedCurrency),
+              Accept:
+                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            },
           },
-        }),
+          customFetchImpl
+        ),
         controller.signal
       );
 
@@ -515,7 +551,7 @@ export async function verifyStorefront(
 
         const resolvedNext = new URL(location, currentUrl).toString();
         const safeNext = await raceWithAbort(
-          assertSafeUrl(resolvedNext, input.lookupFn),
+          resolveSafeUrl(resolvedNext, input.lookupFn),
           controller.signal
         );
 
@@ -530,7 +566,8 @@ export async function verifyStorefront(
         }
 
         redirectChain.push({ url: currentUrl, status: response.status });
-        currentUrl = safeNext.toString();
+        currentSafe = safeNext;
+        currentUrl = safeNext.url.toString();
         continue;
       }
 
@@ -639,19 +676,23 @@ export async function verifyStorefront(
 
       try {
         const safeShopifyUrl = await raceWithAbort(
-          assertSafeUrl(shopifyJsUrl, input.lookupFn),
+          resolveSafeUrl(shopifyJsUrl, input.lookupFn),
           controller.signal
         );
         const shopifyRes = await raceWithAbort(
-          fetchImpl(safeShopifyUrl.toString(), {
-            method: "GET",
-            redirect: "manual",
-            signal: controller.signal,
-            headers: {
-              "User-Agent": USER_AGENT,
-              Accept: "application/json",
+          fetchWithPinnedIp(
+            safeShopifyUrl,
+            {
+              method: "GET",
+              redirect: "manual",
+              signal: controller.signal,
+              headers: {
+                "User-Agent": USER_AGENT,
+                Accept: "application/json",
+              },
             },
-          }),
+            customFetchImpl
+          ),
           controller.signal
         );
 

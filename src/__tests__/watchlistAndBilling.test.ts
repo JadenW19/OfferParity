@@ -1,14 +1,23 @@
+import type Stripe from "stripe";
 import { beforeEach, describe, expect, it } from "vitest";
 import { POST as billingPortalPost } from "@/app/api/billing/portal/route";
-import { POST as billingWebhookPost } from "@/app/api/billing/webhook/route";
+import { GET as billingSessionGet } from "@/app/api/billing/session/route";
+import {
+  handleStripeWebhookEvent,
+  POST as billingWebhookPost,
+} from "@/app/api/billing/webhook/route";
 import { GET as watchlistGet, POST as watchlistPost } from "@/app/api/watchlist/route";
 import {
+  buildRegressionSlackMessage,
   runAllActiveWorkspacesAudit,
   runWorkspaceWatchlistAudit,
 } from "@/lib/monitor/hourlyRunner";
 import {
   addWatchlistItems,
   createPilotWorkspace,
+  getWorkspaceByCustomerId,
+  getWorkspaceItems,
+  listActiveWorkspaces,
   provisionPaidWorkspace,
   resetInMemoryWatchlistStore,
 } from "@/lib/storage/watchlistStore";
@@ -291,5 +300,152 @@ describe("Watchlist Store, Hourly Regression Runner & Billing Routes (Option 2)"
         process.env.OFFERPARITY_ADMIN_TOKEN = prev;
       }
     }
+  });
+
+  it("persists all 6 concurrent item statuses atomically, embeds full adCopy in Slack X-Ray links, and defers cleanly on deadlineMs", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.includes("/404")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(
+        `<!doctype html><html><head><title>Serum</title><meta property="product:price:amount" content="28.00" /><meta property="product:price:currency" content="USD" /><meta property="product:availability" content="in stock" /></head><body></body></html>`,
+        { status: 200, headers: { "Content-Type": "text/html" } }
+      );
+    };
+
+    const ws = await createPilotWorkspace({
+      email: "ops@brand.example.com",
+      brandName: "Brand Concurrent",
+    });
+
+    await addWatchlistItems(
+      ws.managementToken,
+      Array.from({ length: 6 }, (_, idx) => ({
+        adName: `Ad #${idx + 1}`,
+        adCopy: `Get Serum #${idx + 1} today for $28 with code SAVE20.`,
+        landingPageUrl:
+          idx === 2
+            ? "https://shop.example.com/products/404"
+            : `https://shop.example.com/products/serum-${idx + 1}`,
+        dailyBudget: 350,
+      }))
+    );
+
+    const summary = await runWorkspaceWatchlistAudit(ws, {
+      fetchImpl: mockFetch,
+      lookupFn: mockPublicDns,
+      sendSlackAlerts: false,
+    });
+    expect(summary.checkedCount).toBe(6);
+    expect(summary.failCount).toBe(1);
+
+    const storedItems = await getWorkspaceItems(ws.id);
+    expect(storedItems.every((item) => item.lastCheckedAt !== null)).toBe(true);
+    expect(storedItems.filter((item) => item.lastStatus === "FAIL")).toHaveLength(1);
+
+    // Verify Slack X-Ray link carries adCopy (not adName) and dailyBudget
+    const regressionOutcomes = summary.outcomes.filter((o) => o.regressionTriggered);
+    const slackMsg = buildRegressionSlackMessage(
+      ws,
+      regressionOutcomes,
+      [],
+      "https://offerparity.vercel.app"
+    );
+    expect(slackMsg).toContain(encodeURIComponent("Get Serum #3 today for $28 with code SAVE20."));
+    expect(slackMsg).toContain("&budget=350");
+
+    // Verify soft deadlineMs defers items cleanly
+    const deferredSummary = await runWorkspaceWatchlistAudit(ws, {
+      fetchImpl: mockFetch,
+      lookupFn: mockPublicDns,
+      sendSlackAlerts: false,
+      deadlineMs: Date.now() - 10,
+    });
+    expect(deferredSummary.checkedCount).toBe(0);
+    expect(deferredSummary.deferredCount).toBe(6);
+  });
+
+  it("handles all 4 Stripe webhook lifecycle events and GET /api/billing/session hydration", async () => {
+    // 1. checkout.session.completed -> provisions Growth workspace
+    await handleStripeWebhookEvent({
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_live_test_1",
+          customer: "cus_live_test_1",
+          subscription: "sub_live_test_1",
+          customer_details: { email: "buyer@brand.com" },
+          metadata: { plan_tier: "growth" },
+        },
+      },
+    } as unknown as Stripe.Event);
+
+    const provisioned = await getWorkspaceByCustomerId("cus_live_test_1");
+    expect(provisioned?.plan).toBe("growth");
+    expect(provisioned?.status).toBe("active");
+    expect(provisioned?.maxItems).toBe(25);
+
+    // GET /api/billing/session returns token + workspace, and 400 when missing session_id
+    const missingRes = await billingSessionGet(
+      new Request("http://localhost:3000/api/billing/session")
+    );
+    expect(missingRes.status).toBe(400);
+
+    const sessionRes = await billingSessionGet(
+      new Request("http://localhost:3000/api/billing/session?session_id=cs_live_test_1")
+    );
+    expect(sessionRes.status).toBe(200);
+    const sessionJson = (await sessionRes.json()) as {
+      ok: boolean;
+      managementToken: string;
+      workspace: { plan: string };
+    };
+    expect(sessionJson.ok).toBe(true);
+    expect(sessionJson.managementToken).toBe(provisioned?.managementToken);
+
+    // 2. customer.subscription.updated -> upgrades to Agency
+    await handleStripeWebhookEvent({
+      type: "customer.subscription.updated",
+      data: {
+        object: {
+          id: "sub_live_test_1",
+          customer: "cus_live_test_1",
+          status: "active",
+          metadata: { plan_tier: "agency" },
+          items: { data: [] },
+        },
+      },
+    } as unknown as Stripe.Event);
+    expect((await getWorkspaceByCustomerId("cus_live_test_1"))?.plan).toBe("agency");
+
+    // 3. invoice.payment_failed -> marks past_due
+    await handleStripeWebhookEvent({
+      type: "invoice.payment_failed",
+      data: {
+        object: {
+          customer: "cus_live_test_1",
+        },
+      },
+    } as unknown as Stripe.Event);
+    expect((await getWorkspaceByCustomerId("cus_live_test_1"))?.status).toBe("past_due");
+
+    // 4. customer.subscription.deleted -> marks canceled and removes from active cron list
+    await handleStripeWebhookEvent({
+      type: "customer.subscription.deleted",
+      data: {
+        object: {
+          id: "sub_live_test_1",
+          customer: "cus_live_test_1",
+        },
+      },
+    } as unknown as Stripe.Event);
+    expect((await getWorkspaceByCustomerId("cus_live_test_1"))?.status).toBe("canceled");
+    expect(await listActiveWorkspaces()).toHaveLength(0);
   });
 });

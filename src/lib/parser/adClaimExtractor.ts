@@ -1,3 +1,4 @@
+import { roundCurrency } from "@/lib/diff/parityEngine";
 import {
   ExtractedAdClaimsSchema,
   type ClaimSignal,
@@ -107,10 +108,6 @@ interface MoneyToken {
   start: number;
   end: number;
   role: "advertised" | "compareAt" | "savings" | null;
-}
-
-function roundCurrency(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
 function mapCurrencyToken(token: string): string {

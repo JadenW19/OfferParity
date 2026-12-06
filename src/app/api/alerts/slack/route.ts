@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { sendSlackWebhook } from "@/lib/alerts/slackClient";
 import {
   SLACK_WEBHOOK_PREFIX,
   SlackWebhookRequestSchema,
@@ -6,7 +7,6 @@ import {
 import { checkRateLimit, getClientIp } from "@/lib/security/rateLimiter";
 
 const SLACK_RATE_LIMIT_RPM = 10;
-const SLACK_TIMEOUT_MS = 5000;
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
@@ -29,7 +29,7 @@ export async function GET(): Promise<Response> {
 
 export async function POST(req: Request): Promise<Response> {
   const ip = getClientIp(req);
-  const limit = checkRateLimit(`slack-alert:${ip}`, SLACK_RATE_LIMIT_RPM);
+  const limit = await checkRateLimit(`slack-alert:${ip}`, SLACK_RATE_LIMIT_RPM);
 
   if (!limit.allowed) {
     return NextResponse.json(
@@ -99,50 +99,24 @@ export async function POST(req: Request): Promise<Response> {
     );
   }
 
-  const controller = new AbortController();
-  const timeoutHandle = setTimeout(() => controller.abort(), SLACK_TIMEOUT_MS);
-
-  try {
-    const slackRes = await fetch(targetWebhook, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: parsed.data.text }),
-      redirect: "error",
-      signal: controller.signal,
-    });
-
-    if (!slackRes.ok) {
-      console.warn(
-        `[OfferParity] Slack webhook returned HTTP ${slackRes.status}`
-      );
-      return NextResponse.json(
-        {
-          error: `Slack webhook rejected payload with HTTP ${slackRes.status}`,
-          code: "SLACK_UPSTREAM_ERROR",
-        },
-        { status: 502, headers: NO_STORE_HEADERS }
-      );
-    }
-
+  const slackRes = await sendSlackWebhook(targetWebhook, parsed.data.text, {
+    contextLabel: "Slack",
+  });
+  if (!slackRes.ok) {
     return NextResponse.json(
       {
-        ok: true,
-        deliveredAt: new Date().toISOString(),
-      },
-      { status: 200, headers: NO_STORE_HEADERS }
-    );
-  } catch (err) {
-    const reason =
-      err instanceof Error ? err.message : "Failed to reach hooks.slack.com";
-    console.warn("[OfferParity] Slack webhook delivery failed:", reason);
-    return NextResponse.json(
-      {
-        error: "Failed to deliver alert to Slack Incoming Webhook",
-        code: "SLACK_NETWORK_ERROR",
+        error: slackRes.error ?? "Failed to deliver alert to Slack Incoming Webhook",
+        code: slackRes.status ? "SLACK_UPSTREAM_ERROR" : "SLACK_NETWORK_ERROR",
       },
       { status: 502, headers: NO_STORE_HEADERS }
     );
-  } finally {
-    clearTimeout(timeoutHandle);
   }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      deliveredAt: new Date().toISOString(),
+    },
+    { status: 200, headers: NO_STORE_HEADERS }
+  );
 }

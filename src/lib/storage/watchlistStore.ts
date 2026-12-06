@@ -59,7 +59,7 @@ const memoryStore: MemoryStoreState = {
 
 let cachedRedis: Redis | null | undefined;
 
-function getRedisClient(): Redis | null {
+export function getSharedRedisClient(): Redis | null {
   if (cachedRedis !== undefined) {
     return cachedRedis;
   }
@@ -77,6 +77,19 @@ function getRedisClient(): Redis | null {
 
   cachedRedis = new Redis({ url, token });
   return cachedRedis;
+}
+
+function getRedisClient(): Redis | null {
+  return getSharedRedisClient();
+}
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export function isPersistentWatchlistStoreConfigured(): boolean {
@@ -204,7 +217,7 @@ export async function getWorkspaceByToken(
   }
 
   const adminToken = process.env.OFFERPARITY_ADMIN_TOKEN?.trim();
-  if (adminToken && trimmed === adminToken) {
+  if (adminToken && safeTokenEquals(trimmed, adminToken)) {
     const nowIso = new Date().toISOString();
     const adminWorkspace: WatchlistWorkspace = {
       id: "ws_admin_offerparity",
@@ -530,40 +543,49 @@ export async function listActiveWorkspaces(): Promise<WatchlistWorkspace[]> {
   return fetched.filter((ws): ws is WatchlistWorkspace => ws !== null && isEligible(ws));
 }
 
-export async function updateWatchlistItemStatus(
-  workspaceId: string,
-  itemId: string,
-  update: {
-    lastStatus: OverallVerdict;
-    lastHttpStatus: number | null;
-    lastDailyWaste: number;
-    lastFailureSummary: string | null;
-    consecutiveFailures: number;
-    lastCheckedAt: string;
-    lastAlertedAt?: string | null;
-  }
-): Promise<WatchlistItem | null> {
-  const items = await getWorkspaceItems(workspaceId);
-  const idx = items.findIndex((i) => i.id === itemId);
-  if (idx === -1) return null;
+export interface WatchlistItemStatusUpdate {
+  lastStatus: OverallVerdict;
+  lastHttpStatus: number | null;
+  lastDailyWaste: number;
+  lastFailureSummary: string | null;
+  consecutiveFailures: number;
+  lastCheckedAt: string;
+  lastAlertedAt?: string | null;
+}
 
-  const current = items[idx]!;
-  const next: WatchlistItem = {
-    ...current,
-    lastStatus: update.lastStatus,
-    lastHttpStatus: update.lastHttpStatus,
-    lastDailyWaste: update.lastDailyWaste,
-    lastFailureSummary: update.lastFailureSummary,
-    consecutiveFailures: update.consecutiveFailures,
-    lastCheckedAt: update.lastCheckedAt,
-    lastAlertedAt:
-      update.lastAlertedAt !== undefined
-        ? update.lastAlertedAt
-        : current.lastAlertedAt,
-  };
-  items[idx] = next;
-  await saveWorkspaceItems(workspaceId, items);
-  return next;
+/**
+ * Atomically apply a batch of check outcomes for one workspace in a single
+ * Redis SET, eliminating parallel lost-update races.
+ */
+export async function saveWorkspaceItemStatuses(
+  workspaceId: string,
+  updatesById: Map<string, WatchlistItemStatusUpdate>
+): Promise<WatchlistItem[]> {
+  const items = await getWorkspaceItems(workspaceId);
+  if (updatesById.size === 0) {
+    return items;
+  }
+
+  const nextItems = items.map((current) => {
+    const update = updatesById.get(current.id);
+    if (!update) return current;
+    return {
+      ...current,
+      lastStatus: update.lastStatus,
+      lastHttpStatus: update.lastHttpStatus,
+      lastDailyWaste: update.lastDailyWaste,
+      lastFailureSummary: update.lastFailureSummary,
+      consecutiveFailures: update.consecutiveFailures,
+      lastCheckedAt: update.lastCheckedAt,
+      lastAlertedAt:
+        update.lastAlertedAt !== undefined
+          ? update.lastAlertedAt
+          : current.lastAlertedAt,
+    };
+  });
+
+  await saveWorkspaceItems(workspaceId, nextItems);
+  return nextItems;
 }
 
 export async function claimScheduleExecution(

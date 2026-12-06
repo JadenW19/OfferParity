@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
+import { sendSlackWebhook } from "@/lib/alerts/slackClient";
 import { SLACK_WEBHOOK_PREFIX } from "@/lib/schemas";
 import {
   provisionPaidWorkspace,
@@ -35,20 +36,93 @@ async function notifyNewSubscriberSlack(
     return;
   }
 
-  try {
-    await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: `:tada: *New OfferParity Paid Subscriber:* ${email} subscribed to *${plan.toUpperCase()}*`,
-      }),
-      redirect: "error",
-    });
-  } catch (err) {
-    console.warn(
-      "[OfferParity] Failed to send new-subscriber Slack notice:",
-      err instanceof Error ? err.message : "unknown error"
-    );
+  await sendSlackWebhook(
+    webhookUrl,
+    `:tada: *New OfferParity Paid Subscriber:* ${email} subscribed to *${plan.toUpperCase()}*`,
+    { contextLabel: "New-subscriber Slack" }
+  );
+}
+
+export async function handleStripeWebhookEvent(
+  event: Stripe.Event
+): Promise<void> {
+  switch (event.type) {
+    case "checkout.session.completed": {
+      const session = event.data.object as Stripe.Checkout.Session;
+      const customerId =
+        typeof session.customer === "string"
+          ? session.customer
+          : session.customer?.id;
+      const subscriptionId =
+        typeof session.subscription === "string"
+          ? session.subscription
+          : (session.subscription?.id ?? null);
+      const email =
+        session.customer_details?.email ||
+        session.customer_email ||
+        "customer@offerparity.app";
+      const plan: "growth" | "agency" =
+        session.metadata?.plan_tier === "agency" ? "agency" : "growth";
+
+      if (customerId) {
+        await provisionPaidWorkspace({
+          email,
+          plan,
+          stripeCustomerId: customerId,
+          stripeSubscriptionId: subscriptionId,
+          stripeCheckoutSessionId: session.id,
+        });
+        await notifyNewSubscriberSlack(email, plan);
+      }
+      break;
+    }
+
+    case "customer.subscription.updated": {
+      const sub = event.data.object as Stripe.Subscription;
+      const customerId =
+        typeof sub.customer === "string" ? sub.customer : sub.customer.id;
+      const mappedStatus =
+        sub.status === "active" || sub.status === "trialing"
+          ? "active"
+          : sub.status === "past_due" || sub.status === "unpaid"
+            ? "past_due"
+            : "canceled";
+
+      await updateWorkspaceSubscriptionState(customerId, {
+        status: mappedStatus,
+        plan: resolvePlanFromSubscription(sub),
+        stripeSubscriptionId: sub.id,
+      });
+      break;
+    }
+
+    case "customer.subscription.deleted": {
+      const sub = event.data.object as Stripe.Subscription;
+      const customerId =
+        typeof sub.customer === "string" ? sub.customer : sub.customer.id;
+      await updateWorkspaceSubscriptionState(customerId, {
+        status: "canceled",
+        stripeSubscriptionId: sub.id,
+      });
+      break;
+    }
+
+    case "invoice.payment_failed": {
+      const invoice = event.data.object as Stripe.Invoice;
+      const customerId =
+        typeof invoice.customer === "string"
+          ? invoice.customer
+          : invoice.customer?.id;
+      if (customerId) {
+        await updateWorkspaceSubscriptionState(customerId, {
+          status: "past_due",
+        });
+      }
+      break;
+    }
+
+    default:
+      break;
   }
 }
 
@@ -92,85 +166,7 @@ export async function POST(req: Request): Promise<Response> {
   }
 
   try {
-    switch (event.type) {
-      case "checkout.session.completed": {
-        const session = event.data.object as Stripe.Checkout.Session;
-        const customerId =
-          typeof session.customer === "string"
-            ? session.customer
-            : session.customer?.id;
-        const subscriptionId =
-          typeof session.subscription === "string"
-            ? session.subscription
-            : (session.subscription?.id ?? null);
-        const email =
-          session.customer_details?.email ||
-          session.customer_email ||
-          "customer@offerparity.app";
-        const plan: "growth" | "agency" =
-          session.metadata?.plan_tier === "agency" ? "agency" : "growth";
-
-        if (customerId) {
-          await provisionPaidWorkspace({
-            email,
-            plan,
-            stripeCustomerId: customerId,
-            stripeSubscriptionId: subscriptionId,
-            stripeCheckoutSessionId: session.id,
-          });
-          await notifyNewSubscriberSlack(email, plan);
-        }
-        break;
-      }
-
-      case "customer.subscription.updated": {
-        const sub = event.data.object as Stripe.Subscription;
-        const customerId =
-          typeof sub.customer === "string" ? sub.customer : sub.customer.id;
-        const mappedStatus =
-          sub.status === "active" || sub.status === "trialing"
-            ? "active"
-            : sub.status === "past_due" || sub.status === "unpaid"
-              ? "past_due"
-              : "canceled";
-
-        await updateWorkspaceSubscriptionState(customerId, {
-          status: mappedStatus,
-          plan: resolvePlanFromSubscription(sub),
-          stripeSubscriptionId: sub.id,
-        });
-        break;
-      }
-
-      case "customer.subscription.deleted": {
-        const sub = event.data.object as Stripe.Subscription;
-        const customerId =
-          typeof sub.customer === "string" ? sub.customer : sub.customer.id;
-        await updateWorkspaceSubscriptionState(customerId, {
-          status: "canceled",
-          stripeSubscriptionId: sub.id,
-        });
-        break;
-      }
-
-      case "invoice.payment_failed": {
-        const invoice = event.data.object as Stripe.Invoice;
-        const customerId =
-          typeof invoice.customer === "string"
-            ? invoice.customer
-            : invoice.customer?.id;
-        if (customerId) {
-          await updateWorkspaceSubscriptionState(customerId, {
-            status: "past_due",
-          });
-        }
-        break;
-      }
-
-      default:
-        break;
-    }
-
+    await handleStripeWebhookEvent(event);
     return NextResponse.json({ received: true }, { status: 200, headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error(

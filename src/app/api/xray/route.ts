@@ -16,7 +16,7 @@ const NO_STORE_HEADERS = {
 
 export async function POST(req: Request): Promise<Response> {
   const ip = getClientIp(req);
-  const limit = checkRateLimit(`xray:${ip}`, getConfiguredSingleRpm());
+  const limit = await checkRateLimit(`xray:${ip}`, getConfiguredSingleRpm());
   if (!limit.allowed) {
     return NextResponse.json(
       {

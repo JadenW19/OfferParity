@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { roundCurrency } from "@/lib/diff/parityEngine";
 import {
   BatchXRayRequestSchema,
   BatchXRayResponseSchema,
@@ -18,10 +19,6 @@ const BATCH_CONCURRENCY = 4;
 const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
 } as const;
-
-function roundCurrency(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
 
 async function mapWithConcurrency<T, R>(
   items: T[],
@@ -95,7 +92,7 @@ async function auditBatchItem(
 export async function POST(req: Request): Promise<Response> {
   const startedAt = performance.now();
   const ip = getClientIp(req);
-  const limit = checkRateLimit(`xray-batch:${ip}`, BATCH_RATE_LIMIT_RPM);
+  const limit = await checkRateLimit(`xray-batch:${ip}`, BATCH_RATE_LIMIT_RPM);
 
   if (!limit.allowed) {
     return NextResponse.json(

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
+import { resolveAppOrigin } from "@/lib/billing/plans";
 import { BillingPortalRequestSchema } from "@/lib/schemas";
 import {
   getWorkspaceBySessionId,
@@ -9,18 +10,6 @@ import {
 export const dynamic = "force-dynamic";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
-
-function resolveAppOrigin(req: Request): string {
-  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim();
-  if (configured) {
-    return configured.replace(/\/+$/, "");
-  }
-  try {
-    return new URL(req.url).origin;
-  } catch {
-    return "http://localhost:3000";
-  }
-}
 
 export async function POST(req: Request): Promise<Response> {
   const secretKey = process.env.STRIPE_SECRET_KEY?.trim();

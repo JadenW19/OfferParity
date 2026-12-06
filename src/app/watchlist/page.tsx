@@ -31,6 +31,8 @@ interface RunNowSummary {
   totalDailyWaste: number;
 }
 
+const SESSION_TOKEN_KEY = "offerparity.watchlistToken";
+
 export default function WatchlistPage() {
   const [token, setToken] = useState<string>("");
   const [workspace, setWorkspace] = useState<PublicWatchlistWorkspace | null>(
@@ -85,6 +87,11 @@ export default function WatchlistPage() {
       }
       setWorkspace(data.workspace);
       setToken(trimmed);
+      try {
+        window.sessionStorage.setItem(SESSION_TOKEN_KEY, trimmed);
+      } catch {
+        // Ignore restricted sessionStorage
+      }
       if (typeof data.persistentStore === "boolean") {
         setPersistentStore(data.persistentStore);
       }
@@ -102,7 +109,24 @@ export default function WatchlistPage() {
       const params = new URLSearchParams(window.location.search);
       const urlToken = params.get("token")?.trim();
       if (urlToken) {
+        try {
+          window.sessionStorage.setItem(SESSION_TOKEN_KEY, urlToken);
+        } catch {
+          // Ignore restricted sessionStorage
+        }
+        window.history.replaceState(null, "", "/watchlist");
         void loadWorkspace(urlToken);
+        return;
+      }
+      try {
+        const storedToken = window.sessionStorage
+          .getItem(SESSION_TOKEN_KEY)
+          ?.trim();
+        if (storedToken) {
+          void loadWorkspace(storedToken);
+        }
+      } catch {
+        // Ignore restricted sessionStorage
       }
     });
     return () => window.cancelAnimationFrame(rafId);
@@ -138,14 +162,15 @@ export default function WatchlistPage() {
       }
       setWorkspace(data.workspace);
       setToken(data.managementToken);
+      try {
+        window.sessionStorage.setItem(SESSION_TOKEN_KEY, data.managementToken);
+      } catch {
+        // Ignore restricted sessionStorage
+      }
       if (typeof data.persistentStore === "boolean") {
         setPersistentStore(data.persistentStore);
       }
-      window.history.replaceState(
-        null,
-        "",
-        `/watchlist?token=${encodeURIComponent(data.managementToken)}`
-      );
+      window.history.replaceState(null, "", "/watchlist");
       setNoticeMsg(
         "7-day pilot watchlist created. Bookmark this URL to return anytime."
       );

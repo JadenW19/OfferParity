@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { sendSlackWebhook } from "@/lib/alerts/slackClient";
 import {
   LeadCaptureRequestSchema,
   SLACK_WEBHOOK_PREFIX,
@@ -9,7 +10,6 @@ import { checkRateLimit, getClientIp } from "@/lib/security/rateLimiter";
 export const dynamic = "force-dynamic";
 
 const LEADS_RATE_LIMIT_RPM = 10;
-const SLACK_TIMEOUT_MS = 5000;
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
@@ -59,7 +59,7 @@ function buildLeadSlackMessage(lead: LeadCaptureRequest): string {
 
 export async function POST(req: Request): Promise<Response> {
   const ip = getClientIp(req);
-  const limit = checkRateLimit(`leads:${ip}`, LEADS_RATE_LIMIT_RPM);
+  const limit = await checkRateLimit(`leads:${ip}`, LEADS_RATE_LIMIT_RPM);
 
   if (!limit.allowed) {
     return NextResponse.json(
@@ -108,33 +108,12 @@ export async function POST(req: Request): Promise<Response> {
   let notifiedSlack = false;
 
   if (webhookUrl) {
-    const controller = new AbortController();
-    const timeoutHandle = setTimeout(() => controller.abort(), SLACK_TIMEOUT_MS);
-
-    try {
-      const slackRes = await fetch(webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: buildLeadSlackMessage(lead) }),
-        redirect: "error",
-        signal: controller.signal,
-      });
-
-      if (!slackRes.ok) {
-        console.warn(
-          `[OfferParity] Lead Slack notification failed with HTTP ${slackRes.status}`
-        );
-      } else {
-        notifiedSlack = true;
-      }
-    } catch (err) {
-      console.warn(
-        "[OfferParity] Lead Slack notification error:",
-        err instanceof Error ? err.message : "network error"
-      );
-    } finally {
-      clearTimeout(timeoutHandle);
-    }
+    const slackRes = await sendSlackWebhook(
+      webhookUrl,
+      buildLeadSlackMessage(lead),
+      { contextLabel: "Lead Slack" }
+    );
+    notifiedSlack = slackRes.ok;
   } else {
     console.info(
       `[OfferParity] Lead captured (no Slack webhook configured): ${lead.email} [${lead.planInterest}]`

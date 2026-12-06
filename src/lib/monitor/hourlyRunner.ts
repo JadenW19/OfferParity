@@ -1,25 +1,28 @@
-import {
-  SLACK_WEBHOOK_PREFIX,
-  type WatchlistItem,
-  type WatchlistWorkspace,
-  type XRayReport,
+import { sendSlackWebhook } from "@/lib/alerts/slackClient";
+import type {
+  WatchlistItem,
+  WatchlistWorkspace,
+  XRayReport,
 } from "@/lib/schemas";
 import {
   claimScheduleExecution,
   getWorkspaceItems,
   listActiveWorkspaces,
-  updateWatchlistItemStatus,
+  saveWorkspaceItemStatuses,
+  type WatchlistItemStatusUpdate,
 } from "@/lib/storage/watchlistStore";
 import type { DnsLookupFn } from "@/lib/verifier/ssrfGuard";
 import { runSingleXRay } from "@/lib/xrayRunner";
 
-const MONITOR_CONCURRENCY = 3;
-const SLACK_TIMEOUT_MS = 5000;
+const MONITOR_CONCURRENCY = 6;
+const SCHEDULE_SOFT_BUDGET_MS = 45_000;
 
 export interface WorkspaceAuditItemOutcome {
   itemId: string;
   adName: string;
+  adCopy: string;
   landingPageUrl: string;
+  dailyBudget: number;
   previousStatus: WatchlistItem["lastStatus"];
   currentStatus: XRayReport["overallStatus"];
   dailyWaste: number;
@@ -32,6 +35,7 @@ export interface WorkspaceAuditSummary {
   workspaceId: string;
   brandName: string;
   checkedCount: number;
+  deferredCount: number;
   failCount: number;
   warnCount: number;
   passCount: number;
@@ -56,46 +60,7 @@ function isTransient5xxFailure(report: XRayReport): boolean {
   );
 }
 
-async function postSlackWebhook(
-  webhookUrl: string,
-  text: string,
-  fetchImpl: typeof fetch
-): Promise<boolean> {
-  if (!webhookUrl.startsWith(SLACK_WEBHOOK_PREFIX)) {
-    console.warn("[OfferParity] Ignoring non-Slack webhook URL on watchlist.");
-    return false;
-  }
-
-  const controller = new AbortController();
-  const timeoutHandle = setTimeout(() => controller.abort(), SLACK_TIMEOUT_MS);
-
-  try {
-    const res = await fetchImpl(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-      redirect: "error",
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      console.warn(
-        `[OfferParity] Watchlist Slack webhook returned HTTP ${res.status}`
-      );
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.warn(
-      "[OfferParity] Watchlist Slack webhook delivery failed:",
-      err instanceof Error ? err.message : "unknown error"
-    );
-    return false;
-  } finally {
-    clearTimeout(timeoutHandle);
-  }
-}
-
-function buildRegressionSlackMessage(
+export function buildRegressionSlackMessage(
   workspace: WatchlistWorkspace,
   regressions: WorkspaceAuditItemOutcome[],
   recoveries: WorkspaceAuditItemOutcome[],
@@ -114,7 +79,7 @@ function buildRegressionSlackMessage(
     lines.push("");
 
     for (const r of regressions) {
-      const xrayUrl = `${appOrigin}/?url=${encodeURIComponent(r.landingPageUrl)}&ad=${encodeURIComponent(r.adName)}&budget=500`;
+      const xrayUrl = `${appOrigin}/?url=${encodeURIComponent(r.landingPageUrl)}&ad=${encodeURIComponent(r.adCopy.slice(0, 1500))}&budget=${Math.round(r.dailyBudget)}`;
       lines.push(
         `• *[FAIL]* ${r.adName} ($${r.dailyWaste.toFixed(0)}/day) — ${r.failureSummary ?? "Confirmed offer break"}\n  <${r.landingPageUrl}|Landing Page> · <${xrayUrl}|Open X-Ray>`
       );
@@ -131,6 +96,15 @@ function buildRegressionSlackMessage(
   return lines.join("\n");
 }
 
+function sortOldestCheckedFirst(items: WatchlistItem[]): WatchlistItem[] {
+  return [...items].sort((a, b) => {
+    if (!a.lastCheckedAt && !b.lastCheckedAt) return 0;
+    if (!a.lastCheckedAt) return -1;
+    if (!b.lastCheckedAt) return 1;
+    return a.lastCheckedAt.localeCompare(b.lastCheckedAt);
+  });
+}
+
 export async function runWorkspaceWatchlistAudit(
   workspace: WatchlistWorkspace,
   options?: {
@@ -138,11 +112,13 @@ export async function runWorkspaceWatchlistAudit(
     lookupFn?: DnsLookupFn;
     appOrigin?: string;
     sendSlackAlerts?: boolean;
+    deadlineMs?: number;
   }
 ): Promise<WorkspaceAuditSummary> {
-  const items = (await getWorkspaceItems(workspace.id)).filter(
+  const enabledItems = (await getWorkspaceItems(workspace.id)).filter(
     (item) => item.enabled
   );
+  const items = sortOldestCheckedFirst(enabledItems);
   const fetchImpl = options?.fetchImpl ?? fetch;
   const appOrigin =
     options?.appOrigin ??
@@ -150,8 +126,18 @@ export async function runWorkspaceWatchlistAudit(
       "https://offerparity.vercel.app");
 
   const outcomes: WorkspaceAuditItemOutcome[] = [];
+  const pendingUpdates = new Map<string, WatchlistItemStatusUpdate>();
+  let deferredCount = 0;
 
   for (let i = 0; i < items.length; i += MONITOR_CONCURRENCY) {
+    if (
+      options?.deadlineMs !== undefined &&
+      Date.now() >= options.deadlineMs
+    ) {
+      deferredCount = items.length - i;
+      break;
+    }
+
     const slice = items.slice(i, i + MONITOR_CONCURRENCY);
     const batch = await Promise.all(
       slice.map(async (item): Promise<WorkspaceAuditItemOutcome> => {
@@ -185,7 +171,7 @@ export async function runWorkspaceWatchlistAudit(
           const recovered = item.lastStatus === "FAIL" && !isFail;
           const failureSummary = summarizeFailure(report);
 
-          await updateWatchlistItemStatus(workspace.id, item.id, {
+          pendingUpdates.set(item.id, {
             lastStatus: report.overallStatus,
             lastHttpStatus: report.storefront.httpStatus,
             lastDailyWaste: report.waste.estimatedDailyWaste,
@@ -202,7 +188,9 @@ export async function runWorkspaceWatchlistAudit(
           return {
             itemId: item.id,
             adName: item.adName,
+            adCopy: item.adCopy,
             landingPageUrl: item.landingPageUrl,
+            dailyBudget: item.dailyBudget,
             previousStatus: item.lastStatus,
             currentStatus: report.overallStatus,
             dailyWaste: report.waste.estimatedDailyWaste,
@@ -220,7 +208,9 @@ export async function runWorkspaceWatchlistAudit(
           return {
             itemId: item.id,
             adName: item.adName,
+            adCopy: item.adCopy,
             landingPageUrl: item.landingPageUrl,
+            dailyBudget: item.dailyBudget,
             previousStatus: item.lastStatus,
             currentStatus: "WARN",
             dailyWaste: 0,
@@ -232,6 +222,10 @@ export async function runWorkspaceWatchlistAudit(
       })
     );
     outcomes.push(...batch);
+  }
+
+  if (pendingUpdates.size > 0) {
+    await saveWorkspaceItemStatuses(workspace.id, pendingUpdates);
   }
 
   const regressions = outcomes.filter((o) => o.regressionTriggered);
@@ -249,17 +243,18 @@ export async function runWorkspaceWatchlistAudit(
       recoveries,
       appOrigin
     );
-    slackAlertSent = await postSlackWebhook(
-      workspace.slackWebhookUrl,
-      text,
-      fetchImpl
-    );
+    const slackRes = await sendSlackWebhook(workspace.slackWebhookUrl, text, {
+      fetchImpl,
+      contextLabel: "Watchlist Slack",
+    });
+    slackAlertSent = slackRes.ok;
   }
 
   return {
     workspaceId: workspace.id,
     brandName: workspace.brandName,
     checkedCount: outcomes.length,
+    deferredCount,
     failCount: outcomes.filter((o) => o.currentStatus === "FAIL").length,
     warnCount: outcomes.filter(
       (o) =>
@@ -279,6 +274,7 @@ export async function runAllActiveWorkspacesAudit(options?: {
   executionId?: string;
   fetchImpl?: typeof fetch;
   lookupFn?: DnsLookupFn;
+  deadlineMs?: number;
 }): Promise<{
   skippedDuplicate: boolean;
   workspacesAudited: number;
@@ -295,14 +291,24 @@ export async function runAllActiveWorkspacesAudit(options?: {
     }
   }
 
+  const deadlineMs =
+    options?.deadlineMs ?? Date.now() + SCHEDULE_SOFT_BUDGET_MS;
   const workspaces = await listActiveWorkspaces();
   const summaries: WorkspaceAuditSummary[] = [];
 
   for (const ws of workspaces) {
+    if (Date.now() >= deadlineMs) {
+      console.warn(
+        `[OfferParity] Soft schedule budget reached; deferring remaining workspaces (${workspaces.length - summaries.length} left)`
+      );
+      break;
+    }
+
     const summary = await runWorkspaceWatchlistAudit(ws, {
       fetchImpl: options?.fetchImpl,
       lookupFn: options?.lookupFn,
       sendSlackAlerts: true,
+      deadlineMs,
     });
     summaries.push(summary);
   }

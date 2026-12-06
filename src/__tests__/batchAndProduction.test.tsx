@@ -166,17 +166,17 @@ describe("Production API Routes (/api/xray/batch, /api/alerts/slack, /api/health
 
   it("enforces sliding-window per-IP rate limiting and exposes GET /api/health", async () => {
     const t0 = 1_700_000_000_000;
-    expect(checkRateLimit("ip:1", 2, { nowMs: t0, forceEnableInTest: true }).allowed).toBe(true);
-    expect(checkRateLimit("ip:1", 2, { nowMs: t0 + 100, forceEnableInTest: true }).allowed).toBe(
+    expect((await checkRateLimit("ip:1", 2, { nowMs: t0, forceEnableInTest: true })).allowed).toBe(true);
+    expect((await checkRateLimit("ip:1", 2, { nowMs: t0 + 100, forceEnableInTest: true })).allowed).toBe(
       true
     );
-    const blocked = checkRateLimit("ip:1", 2, { nowMs: t0 + 200, forceEnableInTest: true });
+    const blocked = await checkRateLimit("ip:1", 2, { nowMs: t0 + 200, forceEnableInTest: true });
     expect(blocked.allowed).toBe(false);
     expect(blocked.retryAfterSeconds).toBeGreaterThan(0);
 
     // Window slides forward past 60s
     expect(
-      checkRateLimit("ip:1", 2, { nowMs: t0 + 61_000, forceEnableInTest: true }).allowed
+      (await checkRateLimit("ip:1", 2, { nowMs: t0 + 61_000, forceEnableInTest: true })).allowed
     ).toBe(true);
 
     const healthRes = await getHealth();

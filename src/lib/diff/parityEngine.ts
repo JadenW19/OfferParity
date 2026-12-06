@@ -37,7 +37,7 @@ function isPureSizeVariant(title: string): boolean {
   return PURE_SIZE_VARIANT_PATTERN.test(title.trim());
 }
 
-function roundCurrency(value: number): number {
+export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 

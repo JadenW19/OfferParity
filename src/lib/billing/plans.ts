@@ -46,3 +46,15 @@ export function resolveStripePriceId(plan: LeadPlanInterest): string {
     BILLING_PLANS.growth.defaultPriceId
   );
 }
+
+export function resolveAppOrigin(req: Request): string {
+  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  try {
+    return new URL(req.url).origin;
+  } catch {
+    return "http://localhost:3000";
+  }
+}

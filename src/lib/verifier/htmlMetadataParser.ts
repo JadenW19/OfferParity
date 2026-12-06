@@ -425,6 +425,7 @@ function escapeRegExp(value: string): string {
 
 function detectOnPagePromo(
   $: cheerio.CheerioAPI,
+  visibleText: string,
   promoCode?: string | null
 ): PromoVerification | null {
   const normalizedCode = promoCode?.trim().toUpperCase() || null;
@@ -437,9 +438,6 @@ function detectOnPagePromo(
   const ogDescription =
     $('meta[property="og:description"]').attr("content") ?? "";
 
-  const $clone = cheerio.load($.html());
-  $clone("script, style, noscript").remove();
-  const visibleText = $clone("body").text();
   const searchableText = `${metaDescription}\n${ogDescription}\n${visibleText}`
     .replace(/\s+/g, " ")
     .trim();
@@ -490,6 +488,7 @@ function detectOnPagePromo(
 function detectSubscriptionAndBundleSignals(
   $: cheerio.CheerioAPI,
   html: string,
+  visibleText: string,
   basePrice: number | null
 ): SubscriptionPricing {
   const lowerHtml = html.toLowerCase();
@@ -512,10 +511,6 @@ function detectSubscriptionAndBundleSignals(
   ) {
     provider = "Shopify Subscriptions";
   }
-
-  const $clone = cheerio.load(html);
-  $clone("script, style, noscript").remove();
-  const visibleText = $clone("body").text().replace(/\s+/g, " ").trim();
 
   const subPhraseRegex =
     /\b(?:subscribe\s*(?:&|and)\s*save|autoship(?:\s*(?:&|and)\s*save)?|auto[-\s]?deliver|monthly\s+subscription)\b/gi;
@@ -803,21 +798,36 @@ export function parseHtmlStorefrontMetadata(
         : "http_only";
 
   const resolvedBasePrice = jsonLd.basePrice ?? microdata?.basePrice ?? ogPrice;
+  const localization = detectStorefrontLocalization($, html);
+  const title = jsonLd.title ?? microdata?.title ?? ogTitle;
+  const compareAtPrice =
+    jsonLd.compareAtPrice ?? microdata?.compareAtPrice ?? ogCompareAt;
+  const currency = jsonLd.currency ?? microdata?.currency ?? ogCurrency;
+  const inStock = jsonLd.inStock ?? microdata?.inStock ?? ogStock;
+  const variants =
+    jsonLd.variants.length > 0
+      ? jsonLd.variants
+      : (microdata?.variants ?? []);
+
+  // Single-pass visible text extraction after all DOM/meta/JSON-LD queries finish.
+  $("script, style, noscript").remove();
+  const visibleText = $("body").text().replace(/\s+/g, " ").trim();
 
   return {
-    title: jsonLd.title ?? microdata?.title ?? ogTitle,
+    title,
     basePrice: resolvedBasePrice,
-    compareAtPrice:
-      jsonLd.compareAtPrice ?? microdata?.compareAtPrice ?? ogCompareAt,
-    currency: jsonLd.currency ?? microdata?.currency ?? ogCurrency,
-    inStock: jsonLd.inStock ?? microdata?.inStock ?? ogStock,
-    variants:
-      jsonLd.variants.length > 0
-        ? jsonLd.variants
-        : (microdata?.variants ?? []),
-    promoVerification: detectOnPagePromo($, promoCode),
-    subscriptionPricing: detectSubscriptionAndBundleSignals($, html, resolvedBasePrice),
-    localization: detectStorefrontLocalization($, html),
+    compareAtPrice,
+    currency,
+    inStock,
+    variants,
+    promoVerification: detectOnPagePromo($, visibleText, promoCode),
+    subscriptionPricing: detectSubscriptionAndBundleSignals(
+      $,
+      html,
+      visibleText,
+      resolvedBasePrice
+    ),
+    localization,
     source,
   };
 }

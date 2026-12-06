@@ -107,7 +107,7 @@ export async function GET(req: Request): Promise<Response> {
 
 export async function POST(req: Request): Promise<Response> {
   const ip = getClientIp(req);
-  const limit = checkRateLimit(`watchlist:${ip}`, WATCHLIST_RATE_LIMIT_RPM);
+  const limit = await checkRateLimit(`watchlist:${ip}`, WATCHLIST_RATE_LIMIT_RPM);
   if (!limit.allowed) {
     return NextResponse.json(
       {

@@ -1,4 +1,7 @@
+import { getSharedRedisClient } from "@/lib/storage/watchlistStore";
+
 const WINDOW_MS = 60_000;
+const WINDOW_TTL_SECONDS = 65;
 const MAX_TRACKED_KEYS = 5_000;
 
 const requestBuckets = new Map<string, number[]>();
@@ -28,21 +31,11 @@ export function getConfiguredSingleRpm(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 30;
 }
 
-export function checkRateLimit(
+function checkInMemoryRateLimit(
   bucketKey: string,
   limitPerMinute: number,
-  options?: { nowMs?: number; forceEnableInTest?: boolean }
+  now: number
 ): RateLimitDecision {
-  if (process.env.NODE_ENV === "test" && !options?.forceEnableInTest) {
-    return {
-      allowed: true,
-      limit: limitPerMinute,
-      remaining: limitPerMinute,
-      retryAfterSeconds: 0,
-    };
-  }
-
-  const now = options?.nowMs ?? Date.now();
   const cutoff = now - WINDOW_MS;
 
   if (requestBuckets.size > MAX_TRACKED_KEYS && !requestBuckets.has(bucketKey)) {
@@ -76,6 +69,62 @@ export function checkRateLimit(
     remaining: Math.max(0, limitPerMinute - activeTimestamps.length),
     retryAfterSeconds: 0,
   };
+}
+
+export async function checkRateLimit(
+  bucketKey: string,
+  limitPerMinute: number,
+  options?: { nowMs?: number; forceEnableInTest?: boolean }
+): Promise<RateLimitDecision> {
+  if (process.env.NODE_ENV === "test" && !options?.forceEnableInTest) {
+    return {
+      allowed: true,
+      limit: limitPerMinute,
+      remaining: limitPerMinute,
+      retryAfterSeconds: 0,
+    };
+  }
+
+  const now = options?.nowMs ?? Date.now();
+  const redis =
+    process.env.NODE_ENV === "test" ? null : getSharedRedisClient();
+
+  if (redis) {
+    try {
+      const windowId = Math.floor(now / WINDOW_MS);
+      const redisKey = `offerparity:rl:${bucketKey}:${windowId}`;
+      const count = await redis.incr(redisKey);
+      if (count === 1) {
+        await redis.expire(redisKey, WINDOW_TTL_SECONDS);
+      }
+      if (count > limitPerMinute) {
+        const elapsedMs = now % WINDOW_MS;
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((WINDOW_MS - elapsedMs) / 1000)
+        );
+        return {
+          allowed: false,
+          limit: limitPerMinute,
+          remaining: 0,
+          retryAfterSeconds,
+        };
+      }
+      return {
+        allowed: true,
+        limit: limitPerMinute,
+        remaining: Math.max(0, limitPerMinute - count),
+        retryAfterSeconds: 0,
+      };
+    } catch (err) {
+      console.warn(
+        "[OfferParity] Redis rate limiter fallback to memory:",
+        err instanceof Error ? err.message : "unknown error"
+      );
+    }
+  }
+
+  return checkInMemoryRateLimit(bucketKey, limitPerMinute, now);
 }
 
 export function resetRateLimiterForTests(): void {

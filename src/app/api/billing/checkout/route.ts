@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
-import { resolveStripePriceId } from "@/lib/billing/plans";
+import { resolveAppOrigin, resolveStripePriceId } from "@/lib/billing/plans";
 import { BillingCheckoutRequestSchema } from "@/lib/schemas";
 import { checkRateLimit, getClientIp } from "@/lib/security/rateLimiter";
 
@@ -12,22 +12,9 @@ const NO_STORE_HEADERS = {
   "Cache-Control": "no-store",
 } as const;
 
-function resolveAppOrigin(req: Request): string {
-  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim();
-  if (configured) {
-    return configured.replace(/\/+$/, "");
-  }
-  try {
-    const reqUrl = new URL(req.url);
-    return reqUrl.origin;
-  } catch {
-    return "http://localhost:3000";
-  }
-}
-
 export async function POST(req: Request): Promise<Response> {
   const ip = getClientIp(req);
-  const limit = checkRateLimit(`billing-checkout:${ip}`, CHECKOUT_RATE_LIMIT_RPM);
+  const limit = await checkRateLimit(`billing-checkout:${ip}`, CHECKOUT_RATE_LIMIT_RPM);
   if (!limit.allowed) {
     return NextResponse.json(
       {

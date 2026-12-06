@@ -209,15 +209,21 @@ export function isBlockedIpAddress(address: string): boolean {
   return true;
 }
 
+export interface SafeResolvedUrl {
+  url: URL;
+  pinnedAddress: string | null;
+  pinnedFamily: 4 | 6 | null;
+}
+
 /**
  * Validate that a target URL uses http/https, has no embedded credentials,
  * does not reference local/internal domains, and resolves exclusively to
- * public non-reserved IP addresses.
+ * public non-reserved IP addresses. Returns the first validated IP for pinning.
  */
-export async function assertSafeUrl(
+export async function resolveSafeUrl(
   rawUrl: string,
   lookupFn: DnsLookupFn = dns.lookup
-): Promise<URL> {
+): Promise<SafeResolvedUrl> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -265,7 +271,11 @@ export async function assertSafeUrl(
     if (isBlockedIpAddress(cleanHost)) {
       throw new SsrfBlockedError(`Private or reserved IP literal "${cleanHost}"`);
     }
-    return parsed;
+    return {
+      url: parsed,
+      pinnedAddress: cleanHost,
+      pinnedFamily: ipVersion === 6 ? 6 : 4,
+    };
   }
 
   const addresses = await lookupFn(cleanHost, { all: true });
@@ -281,5 +291,18 @@ export async function assertSafeUrl(
     }
   }
 
-  return parsed;
+  const primary = addresses[0]!;
+  return {
+    url: parsed,
+    pinnedAddress: primary.address,
+    pinnedFamily: primary.family === 6 ? 6 : 4,
+  };
+}
+
+export async function assertSafeUrl(
+  rawUrl: string,
+  lookupFn: DnsLookupFn = dns.lookup
+): Promise<URL> {
+  const resolved = await resolveSafeUrl(rawUrl, lookupFn);
+  return resolved.url;
 }
